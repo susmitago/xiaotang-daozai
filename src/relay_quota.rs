@@ -217,6 +217,8 @@ pub fn parse_sub2api(v:&Value)->Result<Snapshot,String> {
             }
             if let Some(rows)=v["rate_limits"].as_array() {
                 if rows.len()>3 {return Err("站点返回了重复或过多的限额周期".into());}
+                // 只有周期限额的 Key 没有余额可显示，按周期剩余百分比展示；另有总额度时仍不冒充余额。
+                let scope=if v["quota"].is_null(){Scope::Subscription}else{Scope::Key};
                 let mut seen=std::collections::HashSet::new();
                 for row in rows {
                     if !row["unit"].is_null()&&row["unit"]!="USD"{return Err("站点返回了未知的额度单位".into());}
@@ -224,7 +226,7 @@ pub fn parse_sub2api(v:&Value)->Result<Snapshot,String> {
                     if !seen.insert(seconds){return Err("站点返回了重复的限额周期".into());}
                     let limit=nonnegative(row,"limit")?;let used=nonnegative(row,"used")?;let remaining=required(row,"remaining")?;
                     // Official rate_limits fields are USD spending limits, not request counts.
-                    amounts.push(amount(label,"USD",Some(remaining),Some(limit),Some(used),false,Scope::Key));
+                    amounts.push(amount(label,"USD",Some(remaining),Some(limit),Some(used),false,scope));
                     if let Some(w)=window(label,limit,remaining,Some(seconds),expiry(&row["reset_at"])){windows.push(w);}
                 }
             }
@@ -675,6 +677,18 @@ mod tests {
         }
         let q=parse_sub2api(&json!({"mode":"quota_limited","isValid":true,"quota":{"limit":10,"used":2,"remaining":8,"unit":"USD"},"rate_limits":[{"window":"7d","limit":20,"used":20,"remaining":0}]})).unwrap().relay.unwrap();
         assert_eq!(q.compact(),"余额暂不可查询");assert!(!q.full().contains("API Key 总额度"));
+    }
+    #[test] fn sub2api_key_with_only_period_limits_shows_their_percentages(){
+        let mut v=json!({"mode":"quota_limited","isValid":true,"rate_limits":[{"window":"5h","limit":20,"used":5,"remaining":15,"reset_at":"2030-01-01T00:00:00Z"},{"window":"7d","limit":200,"used":120,"remaining":80}]});
+        let s=parse_sub2api(&v).unwrap();let q=s.relay.unwrap();
+        assert_eq!(q.compact(),"5 小时剩余 75%");assert_eq!(q.pinned(1),q.compact());
+        assert!(q.full().contains("5 小时：剩余 75%")&&q.full().contains("每周：剩余 40%")&&!q.full().contains("暂不可查询"));
+        // 界面按同名周期取重置时间。
+        assert_eq!(s.windows.iter().find(|w|w.label==q.primary().unwrap().label).unwrap().reset,Some(1893456000));
+        v["rate_limits"][1]["used"]=json!(200);v["rate_limits"][1]["remaining"]=json!(0);
+        assert_eq!(parse_sub2api(&v).unwrap().relay.unwrap().compact(),"每周剩余 0%");
+        v["rate_limits"]=json!([]);let q=parse_sub2api(&v);
+        assert!(q.is_err()||q.unwrap().relay.unwrap().compact().ends_with("暂不可查询"));
     }
     #[test] fn compatible_billing_ratio_matches_the_settings_and_survives_old_cache() {
         let q=parse_one_api(&json!({"object":"billing_subscription","hard_limit_usd":100}),&json!({"object":"list","total_usage":7900})).unwrap().relay.unwrap();
